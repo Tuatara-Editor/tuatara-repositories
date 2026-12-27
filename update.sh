@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
 # update.sh --- Make the dnf, apt and pacman repositories of a published Tuatara release.
 # Copyright (C) 2026 Michael A Jones.  GPL-3.0-or-later; see LICENSE.
-# The packages are those of the release, taken only when each matches the
-# release's SHA256SUMS and GitHub's build record says that Tuatara's release
-# workflow built it from that version's tag (gh attestation verify, gh 2.68
-# or later). The repositories made of them are the whole of the site that
+# The packages are those of the release, taken only when the version's tag is
+# signed with the key in tuatara-release-signer.asc, each package matches the
+# release's SHA256SUMS, and GitHub's build record says that Tuatara's release
+# workflow built it from the commit that tag signs (gh attestation verify, gh
+# 2.68 or later). The repositories made of them are the whole of the site that
 # serves them: rpm/ for dnf (both processors), deb/ for apt (both), arch/
 # for pacman (x86_64), the public key and the version. The lists and the Fedora
 # and Arch packages are signed with the key whose public half is
 # tuatara-repositories.asc beside this script, in a container cut off from the
-# network. Needs curl, python3, gh and podman.
+# network. Needs curl, python3, gpg, gh and podman.
 # Usage: update.sh [--release VERSION] [--force] DIR           all of the below, into DIR/site
 #        update.sh fetch [--release VERSION] [--force] DIR     the packages into DIR/packages
 #        update.sh tools                                       the image the repositories are made in
@@ -25,8 +26,10 @@
 # SITE_URL is where the site is served, for trying this on your own machine.
 set -euo pipefail
 
-here="$(cd "$(dirname "$0")" && pwd)"
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 key_file="$here/tuatara-repositories.asc"
+# the key Tuatara's version tags are signed with
+signer_file="$here/tuatara-release-signer.asc"
 project=Tuatara-Editor/tuatara
 site_url="${SITE_URL:-https://tuatara-editor.github.io/tuatara-repositories}"
 # Fedora 44, which has the tools of all three: createrepo_c, rpmsign, apt-ftparchive, repo-add and gpg
@@ -73,6 +76,42 @@ if not found:
 print(max(found)[1])' <<<"$releases"
 }
 
+# the commit that the tag of version $1 names, printed once the tag's signature is found good; $2 a directory to work in
+tag_commit() {
+  local version="$1" work="$2/tag" object status header
+  rm -rf "$work"
+  mkdir -p "$work"
+  mkdir -m 700 "$work/gpg"
+  github_api "repos/$project/git/ref/tags/$version" > "$work/ref.json" || die "GitHub has no tag $version"
+  object="$(python3 -I -c '
+import json, re, sys
+reference = json.load(open(sys.argv[1]))
+tag = reference["object"]
+if reference["ref"] == "refs/tags/" + sys.argv[2] and tag["type"] == "tag" and re.fullmatch("[0-9a-f]{40}", tag["sha"]):
+    print(tag["sha"])' "$work/ref.json" "$version")" || die "the tag $version cannot be read"
+  [ -n "$object" ] || die "the tag $version is not a signed tag"
+  github_api "repos/$project/git/tags/$object" > "$work/tag.json" || die "GitHub did not give the tag $version"
+  python3 -I -c '
+import json, sys
+verification = json.load(open(sys.argv[1]))["verification"]
+for name in "payload", "signature":
+    open(sys.argv[2] + "/" + name, "wb").write((verification[name] or "").encode())' "$work/tag.json" "$work" ||
+    die "the tag $version cannot be read"
+  GNUPGHOME="$work/gpg" gpg -q --batch --import "$signer_file" 2>/dev/null || die "$signer_file holds no key"
+  # that keyring holds the signer alone; GOODSIG is not said of an expired or revoked key or signature
+  status="$(GNUPGHOME="$work/gpg" gpg --batch --status-fd 1 --verify "$work/signature" "$work/payload" 2>/dev/null)" ||
+    die "the tag $version is not signed with the key of tuatara-release-signer.asc"
+  grep -q '^\[GNUPG:\] GOODSIG ' <<<"$status" || die "the key that signed the tag $version has expired or is revoked"
+  # what was signed names the version itself, so that an older version's tag does not pass under a newer name
+  header="$(sed '/^$/q' "$work/payload")"
+  [ "$(sed -n 's/^tag //p' <<<"$header")" = "$version" ] || die "the signed tag under $version names another version"
+  [ "$(sed -n 's/^type //p' <<<"$header")" = commit ] || die "the tag $version does not name a commit"
+  object="$(sed -n 's/^object //p' <<<"$header")"
+  [[ "$object" =~ ^[0-9a-f]{40}$ ]] || die "the tag $version does not name a commit"
+  rm -rf "$work"
+  echo "$object"
+}
+
 # the file $1 of the site into $2; returns 1 when the site has none, and stops when it cannot be asked
 published_file() {
   local protocols='=https' status
@@ -87,7 +126,7 @@ published_file() {
 }
 
 fetch() {
-  local version="" force="" dir published sums url name hash pattern found
+  local version="" force="" dir published sums url name hash pattern found commit
   while [ $# -gt 1 ]; do
     case "$1" in
       --release) version="$2"; shift 2 ;;
@@ -97,6 +136,7 @@ fetch() {
   done
   dir="${1:?fetch needs a directory}"
   [ -f "$key_file" ] || die "$key_file is missing: see README.md, The signing key"
+  [ -f "$signer_file" ] || die "$signer_file is missing"
   [ -n "$version" ] || version="$(newest_release)"
   version_p "$version" || die "$version is no version of Tuatara"
   mkdir -p "$dir"
@@ -119,6 +159,7 @@ fetch() {
     fi
   fi
 
+  commit="$(tag_commit "$version" "$dir")"
   url="https://github.com/$project/releases/download/$version"
   mkdir "$dir/packages"
   https_curl -o "$dir/packages/SHA256SUMS" "$url/SHA256SUMS" || die "Tuatara $version has no SHA256SUMS"
@@ -135,7 +176,8 @@ fetch() {
     https_curl -o "$dir/packages/$name" "$url/$name" || die "$name could not be downloaded"
     echo "$hash  $dir/packages/$name" | sha256sum -c --status || die "$name does not match SHA256SUMS"
     gh attestation verify "$dir/packages/$name" --repo "$project" --bundle "$dir/record.json" \
-      --signer-workflow "$project/.github/workflows/release.yml" --source-ref "refs/tags/$version" \
+      --cert-identity "https://github.com/$project/.github/workflows/release.yml@refs/tags/$version" \
+      --source-ref "refs/tags/$version" --source-digest "$commit" \
       --deny-self-hosted-runners >/dev/null || die "$name: GitHub's build record does not vouch for it"
     echo "$name: as GitHub built it"
   done
@@ -156,6 +198,35 @@ tools() {
   trap - EXIT
 }
 
+# stops unless the site of DIR/site holds what is made of DIR/packages and not a file more, checked from outside
+# the container that made it, whose tools are Fedora's newest
+check_site() {
+  local dir="$1" site="$1/site" expected found file name
+  [ -z "$(find "$site" ! -type f ! -type d)" ] || die "the site holds something that is no file"
+  expected="$(
+    printf '%s\n' tuatara-repositories.asc version deb/InRelease deb/Packages deb/Packages.gz \
+      rpm/repodata/{repomd.xml,repomd.xml.asc,primary.xml.zst,filelists.xml.zst,other.xml.zst} \
+      arch/x86_64/tuatara.{db,files}{,.sig}
+    for file in "$dir"/packages/*.rpm; do echo "rpm/${file##*/}"; done
+    for file in "$dir"/packages/*.deb; do echo "deb/${file##*/}"; done
+    for file in "$dir"/packages/*.pkg.tar.zst; do printf 'arch/x86_64/%s\n' "${file##*/}" "${file##*/}.sig"; done
+  )"
+  found="$(cd "$site" && find . -type f | sed -E 's|^\./||; s|^(rpm/repodata/)[0-9a-f]{64}-|\1|')"
+  [ "$(LC_ALL=C sort <<<"$found")" = "$(LC_ALL=C sort <<<"$expected")" ] ||
+    die "the site does not hold the files expected: $(diff <(LC_ALL=C sort <<<"$expected") \
+      <(LC_ALL=C sort <<<"$found") | grep '^[<>]' | tr '\n' ' ')"
+  cmp -s "$key_file" "$site/tuatara-repositories.asc" || die "the site's public key is not this one"
+  cmp -s "$dir/packages/version" "$site/version" || die "the site names another version"
+  # the rpms are signed within; the others are the release's files as they are
+  for file in "$dir"/packages/*.{deb,pkg.tar.zst}; do
+    name="${file##*/}"
+    case "$name" in *.deb) name="deb/$name" ;; *) name="arch/x86_64/$name" ;; esac
+    cmp -s "$file" "$site/$name" || die "$name is not the file fetched"
+  done
+  ! grep -rqa --exclude='*.rpm' --exclude='*.deb' --exclude='*.zst' 'PRIVATE KEY' "$site" ||
+    die "the site holds a private key"
+}
+
 make_site() {
   local dir
   dir="$(cd "${1:?make needs a directory}" && pwd)"
@@ -168,11 +239,29 @@ make_site() {
     podman run --rm -i --network=none --security-opt label=disable --tmpfs /keys:mode=700 \
       -v "$here/update.sh:/repo/update.sh:ro" -v "$key_file:/repo/tuatara-repositories.asc:ro" \
       -v "$dir/packages:/packages:ro" -v "$dir/site:/site" "$tools_image" bash /repo/update.sh inside
+  check_site "$dir"
 }
 
 check_signature() {
   gpg -q --batch --verify "$@" 2>/tmp/log ||
     { cat /tmp/log >&2; die "${1##*/} does not verify with tuatara-repositories.asc"; }
+}
+
+# the public key and the secret on standard input into the keyring of GNUPGHOME, and the fingerprint printed;
+# stops unless the secret is the signing subkey of that public key, alone and without a passphrase
+load_key() {
+  local fingerprint listed
+  gpg -q --batch --import "$key_file"
+  gpg -q --batch --import || die "SIGNING_KEY is no key"
+  fingerprint="$(gpg --batch --with-colons --show-keys "$key_file" | awk -F: '$1 == "fpr" { print $10; exit }')"
+  listed="$(gpg --batch --with-colons --list-secret-keys)"
+  [ "$(awk -F: '$1 == "sec" { n++ } $1 == "fpr" && n && !f { f = $10 } END { print n, f }' <<<"$listed")" = \
+    "1 $fingerprint" ] || die "SIGNING_KEY is not the key of tuatara-repositories.asc"
+  [ "$(awk -F: '$1 == "sec" { print $15 }' <<<"$listed")" = "#" ] ||
+    die "SIGNING_KEY holds the primary key: give the signing subkey alone"
+  echo | gpg --batch --pinentry-mode error --local-user "$fingerprint" --sign >/dev/null 2>&1 ||
+    die "SIGNING_KEY has no subkey that signs without a passphrase and is in tuatara-repositories.asc"
+  echo "$fingerprint"
 }
 
 # run in the tools image: the signing key on standard input, the packages in /packages, the site made in /site
@@ -183,16 +272,7 @@ inside() {
   # rpmsign looks for a terminal to ask a passphrase on; the key has none
   export GPG_TTY=/dev/null
   mkdir -m 700 "$GNUPGHOME" /keys/check
-  gpg -q --batch --import "$key_file"
-  gpg -q --batch --import || die "SIGNING_KEY is no key"
-  fingerprint="$(gpg --batch --with-colons --show-keys "$key_file" | awk -F: '$1 == "fpr" { print $10; exit }')"
-  [ "$(gpg --batch --with-colons --list-secret-keys | awk -F: '$1 == "sec" { n++ } $1 == "fpr" && n && !f { f = $10 }
-                                                           END { print n, f }')" = "1 $fingerprint" ] ||
-    die "SIGNING_KEY is not the key of tuatara-repositories.asc"
-  [ "$(gpg --batch --with-colons --list-secret-keys | awk -F: '$1 == "sec" { print $15 }')" = "#" ] ||
-    die "SIGNING_KEY holds the primary key: give the signing subkey alone"
-  echo | gpg --batch --pinentry-mode error --local-user "$fingerprint" --sign >/dev/null 2>&1 ||
-    die "SIGNING_KEY has no subkey that signs without a passphrase and is in tuatara-repositories.asc"
+  fingerprint="$(load_key)"
 
   mkdir -p /site/rpm /site/deb /site/arch/x86_64
   cp "$key_file" /site/tuatara-repositories.asc
@@ -227,7 +307,7 @@ inside() {
   gpg -q --batch --import "$key_file"
   check_signature /site/rpm/repodata/repomd.xml.asc /site/rpm/repodata/repomd.xml
   check_signature /site/deb/InRelease
-  for file in /site/arch/x86_64/{tuatara.db,*.pkg.tar.zst}; do check_signature "$file.sig" "$file"; done
+  for file in /site/arch/x86_64/{tuatara.db,tuatara.files,*.pkg.tar.zst}; do check_signature "$file.sig" "$file"; done
   rpmkeys --dbpath /tmp/rpmdb --import "$key_file"
   for file in /site/rpm/*.rpm; do
     rpmkeys --dbpath /tmp/rpmdb -Kv "$file" | grep -qi 'signature.*: OK' ||
@@ -256,19 +336,26 @@ key_check() {
   echo "The signing subkey ends on $(date -u -d "@$ends" +%F)"
 }
 
-case "${1:-}" in
-  fetch) shift; fetch "$@" ;;
-  tools) tools ;;
-  make) shift; make_site "$@" ;;
-  inside) inside ;;
-  key-check) key_check ;;
-  ""|-h|--help) sed -n '2,/^set -euo/{/^set/!s/^# \{0,1\}//p}' "$0"; exit 2 ;;
-  *)
-    dir="${!#}"
-    fetch "$@"
-    if [ ! -f "$dir/nothing-new" ]; then
-      tools
-      make_site "$dir"
-    fi
-    ;;
-esac
+main() {
+  case "${1:-}" in
+    fetch) shift; fetch "$@" ;;
+    tools) tools ;;
+    make) shift; make_site "$@" ;;
+    inside) inside ;;
+    key-check) key_check ;;
+    ""|-h|--help) sed -n '2,/^set -euo/{/^set/!s/^# \{0,1\}//p}' "$0"; exit 2 ;;
+    *)
+      dir="${!#}"
+      fetch "$@"
+      if [ ! -f "$dir/nothing-new" ]; then
+        tools
+        make_site "$dir"
+      fi
+      ;;
+  esac
+}
+
+# sourced by the tests, which call the functions themselves
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  main "$@"
+fi

@@ -28,7 +28,7 @@ jobs:
     if: github.repository == 'Tuatara-Editor/tuatara-repositories' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    # holds the secret SIGNING_KEY; the environment lets only main have it
+    # may read the secret SIGNING_KEY; the environment lets only main have it
     environment: signing
     permissions:
       contents: read
@@ -53,7 +53,8 @@ jobs:
         if: steps.fetch.outputs.new == 'true'
         run: ./update.sh tools
 
-      # the one step given the key: our script, and Fedora's tools cut off from the network
+      # The one step that reads the key: our script, and Fedora's tools cut off from the network. The runner
+      # holds a job's secrets for the whole job, so every action used in it is GitHub's own, pinned.
       - name: The repositories, signed
         if: steps.fetch.outputs.new == 'true'
         env:
