@@ -28,8 +28,9 @@ set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 key_file="$here/tuatara-repositories.asc"
-# the key Tuatara's version tags are signed with
+# the key Tuatara's version tags are signed with, and its fingerprint as the manual's chapter 19 gives it
 signer_file="$here/tuatara-release-signer.asc"
+signer_fingerprint=9938B239826B86238AF8FCD8174D492DDF3F6B9D
 project=Tuatara-Editor/tuatara
 site_url="${SITE_URL:-https://tuatara-editor.github.io/tuatara-repositories}"
 # Fedora 44, which has the tools of all three: createrepo_c, rpmsign, apt-ftparchive, repo-add and gpg
@@ -98,6 +99,9 @@ for name in "payload", "signature":
     open(sys.argv[2] + "/" + name, "wb").write((verification[name] or "").encode())' "$work/tag.json" "$work" ||
     die "the tag $version cannot be read"
   GNUPGHOME="$work/gpg" gpg -q --batch --import "$signer_file" 2>/dev/null || die "$signer_file holds no key"
+  [ "$(GNUPGHOME="$work/gpg" gpg --batch --with-colons --list-keys |
+         awk -F: '$1 == "pub" { p = 1; next } $1 == "fpr" && p { print $10; p = 0 }')" = "$signer_fingerprint" ] ||
+    die "$signer_file does not hold the key $signer_fingerprint alone"
   # that keyring holds the signer alone; GOODSIG is not said of an expired or revoked key or signature
   status="$(GNUPGHOME="$work/gpg" gpg --batch --status-fd 1 --verify "$work/signature" "$work/payload" 2>/dev/null)" ||
     die "the tag $version is not signed with the key of tuatara-release-signer.asc"
@@ -198,6 +202,27 @@ tools() {
   trap - EXIT
 }
 
+# whether the signed rpm $2 is the rpm $1 with another signature header: the same lead before it and the same
+# octets after it, and the header itself small and without a key
+same_rpm() {
+  python3 -I -c '
+import sys
+
+def parts(path):
+    data = open(path, "rb").read()
+    if data[96:100] != b"\x8e\xad\xe8\x01":
+        sys.exit(1)
+    end = 112 + 16 * int.from_bytes(data[104:108], "big") + int.from_bytes(data[108:112], "big")
+    end += -end % 8
+    if end >= len(data):
+        sys.exit(1)
+    return data[:96], data[96:end], data[end:]
+
+fetched, signed = parts(sys.argv[1]), parts(sys.argv[2])
+sys.exit(0 if fetched[0] == signed[0] and fetched[2] == signed[2] and len(signed[1]) < 1 << 16
+         and b"PRIVATE KEY" not in signed[1] else 1)' "$1" "$2"
+}
+
 # stops unless the site of DIR/site holds what is made of DIR/packages and not a file more, checked from outside
 # the container that made it, whose tools are Fedora's newest
 check_site() {
@@ -218,6 +243,9 @@ check_site() {
   cmp -s "$key_file" "$site/tuatara-repositories.asc" || die "the site's public key is not this one"
   cmp -s "$dir/packages/version" "$site/version" || die "the site names another version"
   # the rpms are signed within; the others are the release's files as they are
+  for file in "$dir"/packages/*.rpm; do
+    same_rpm "$file" "$site/rpm/${file##*/}" || die "rpm/${file##*/} is not the file fetched, signed"
+  done
   for file in "$dir"/packages/*.{deb,pkg.tar.zst}; do
     name="${file##*/}"
     case "$name" in *.deb) name="deb/$name" ;; *) name="arch/x86_64/$name" ;; esac
@@ -243,8 +271,26 @@ make_site() {
 }
 
 check_signature() {
-  gpg -q --batch --verify "$@" 2>/tmp/log ||
-    { cat /tmp/log >&2; die "${1##*/} does not verify with tuatara-repositories.asc"; }
+  local said
+  said="$(gpg -q --batch --verify "$@" 2>&1)" ||
+    die "${1##*/} does not verify with tuatara-repositories.asc: $said"
+}
+
+# every signature of the site $1 checked as a system that has the public key alone checks it; GNUPGHOME and $2,
+# a directory for rpm's keys, are new ones
+check_signatures() {
+  local site="$1" file
+  gpg -q --batch --import "$key_file"
+  check_signature "$site/rpm/repodata/repomd.xml.asc" "$site/rpm/repodata/repomd.xml"
+  check_signature "$site/deb/InRelease"
+  for file in "$site"/arch/x86_64/{tuatara.db,tuatara.files,*.pkg.tar.zst}; do
+    check_signature "$file.sig" "$file"
+  done
+  rpmkeys --dbpath "$2" --import "$key_file"
+  for file in "$site"/rpm/*.rpm; do
+    rpmkeys --dbpath "$2" -Kv "$file" | grep -qi 'signature.*: OK' ||
+      die "${file##*/}: its signature does not verify with tuatara-repositories.asc"
+  done
 }
 
 # the public key and the secret on standard input into the keyring of GNUPGHOME, and the fingerprint printed;
@@ -302,17 +348,8 @@ inside() {
     mv "tuatara.$file.tar.gz.sig" "tuatara.$file.sig"
   done
 
-  # every signature checked as a system that has the public key alone checks it
   export GNUPGHOME=/keys/check
-  gpg -q --batch --import "$key_file"
-  check_signature /site/rpm/repodata/repomd.xml.asc /site/rpm/repodata/repomd.xml
-  check_signature /site/deb/InRelease
-  for file in /site/arch/x86_64/{tuatara.db,tuatara.files,*.pkg.tar.zst}; do check_signature "$file.sig" "$file"; done
-  rpmkeys --dbpath /tmp/rpmdb --import "$key_file"
-  for file in /site/rpm/*.rpm; do
-    rpmkeys --dbpath /tmp/rpmdb -Kv "$file" | grep -qi 'signature.*: OK' ||
-      die "${file##*/}: its signature does not verify with tuatara-repositories.asc"
-  done
+  check_signatures /site /tmp/rpmdb
 
   # GitHub Pages takes a site of 1 GB
   [ "$(du -sm /site | cut -f1)" -lt 900 ] || die "the site is too large for GitHub Pages"

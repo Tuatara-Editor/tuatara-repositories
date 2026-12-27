@@ -44,6 +44,10 @@ fi
 # keyrings of the moment are kept in memory, never on a disk
 memory="${XDG_RUNTIME_DIR:-/dev/shm}"
 [ -d "$memory" ] && [ -w "$memory" ] || die "$memory, where the key is worked on in memory, cannot be written"
+case "$(stat -f -c %T "$memory")" in
+  tmpfs|ramfs) ;;
+  *) die "$memory is not in memory: set XDG_RUNTIME_DIR to a directory that is" ;;
+esac
 scratch="$(mktemp -d "$memory/tuatara-key.XXXXXX")"
 # DIR while it is being filled, taken away again unless the script gets to the end of that
 filling=""

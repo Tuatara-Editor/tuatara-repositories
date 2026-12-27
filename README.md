@@ -39,7 +39,8 @@ GitHub turns a scheduled workflow off after 60 days with nothing happening in
 the repository, and sends mail first; turn it on again on the Actions page.
 
 By hand, with `curl`, `python3`, `gpg`, `gh` and `podman`, the key being given
-to the last step alone:
+to the last step alone. The file the subkey was left in was deleted once GitHub
+had it, so `./new-key.sh export DIR` comes first, which writes it again:
 
 ```sh
 ./update.sh fetch work && ./update.sh tools &&
@@ -48,7 +49,8 @@ to the last step alone:
 
 `./test.sh` checks the scripts with keys made for the purpose, needing no
 network; `./test.sh make` also makes and signs small packages in containers;
-`./test.sh docs FILE...` runs the key lines of Tuatara's README or manual.
+`./test.sh docs FILE...` runs the key lines of Tuatara's README or manual, and
+with `podman` has apt, rpm and pacman judge what they put in place.
 
 `tuatara-release-signer.asc` is the public key Tuatara's tags are signed with,
 as its manual's chapter 19 gives it (from <https://github.com/YardQuit.gpg>,
@@ -76,8 +78,9 @@ type. Give that to GitHub and delete it:
 ```sh
 gh secret set SIGNING_KEY --env signing --repo Tuatara-Editor/tuatara-repositories < FILE
 rm -r "$(dirname FILE)"
-git add tuatara-repositories.asc    # then commit, signed, on a branch and open a pull request
 ```
+
+The public key is then committed as step 9 below says.
 
 Keep a second copy of `DIR` somewhere else, and move the revocation certificate
 in `DIR/openpgp-revocs.d` to a third place: whoever holds it can revoke the
@@ -92,7 +95,7 @@ days before):
 ```sh
 ./new-key.sh renew DIR
 git switch -c renew
-git commit -m "Renew the signing subkey" tuatara-repositories.asc
+git commit -s -S -m "Renew the signing subkey" tuatara-repositories.asc
 git push -u origin renew && gh pr create --fill
 ```
 
@@ -113,30 +116,190 @@ lists signed by a revoked subkey.
 4. Tell everyone, in the release notes and the README, to remove the
    repository as Tuatara's README says, every line of it, and add it again.
 
+The pull request with a new key passes its checks with a warning that Tuatara's
+README names another fingerprint. Once it is merged, `Tests` on `main` fails
+until that README has the new one: change it straight after.
+
 `./new-key.sh export DIR` writes the signing subkey out again, should GitHub's
 secret need to be set anew.
 
 ## Setting the repository up on GitHub
 
 Whoever changes `main` here has the signing key, and whoever makes a version
-tag in Tuatara starts a release. Protect both before there is a secret.
+tag in Tuatara starts a release. Protect both before there is a secret. Steps
+marked *you* need your signing key, your passphrase or the offline medium; the
+others are `gh` commands, run as an owner of the organisation, each followed by
+the one that shows the setting took. Run them in this order, in this shell:
 
-1. In `Tuatara-Editor/tuatara`, *Settings, Rules*: a tag ruleset for `*.*`
-   (version tags) restricting creation, update and deletion to administrators.
-2. Make `Tuatara-Editor/tuatara-repositories`, public and empty, and give no one
-   else write access to it.
-3. There, *Settings, Actions, General*: allow actions of GitHub and of the
-   organisation only, require them to be pinned to a full commit, and give the
-   workflow token read access only.
-4. Push `main`. *Settings, Rules*: a ruleset for `main` requiring a pull
-   request, signed commits and no force push or deletion.
-5. *Settings, Environments*: make `signing`, its deployment branches limited to
-   `main`.
-6. *Settings, Pages*: the source is *GitHub Actions*. In the environment
-   `github-pages` that this makes, keep the deployment branch `main`.
-7. Only now make the key (above), which gives the environment its secret, and
-   commit the public key and the fingerprint by a pull request.
-8. *Actions, Publish, Run workflow*.
+```sh
+repo=Tuatara-Editor/tuatara-repositories
+```
+
+**1. Version tags in Tuatara** are made, moved and deleted by owners alone.
+
+```sh
+gh api --method POST repos/Tuatara-Editor/tuatara/rulesets --input - <<'END'
+{
+  "name": "version tags",
+  "target": "tag",
+  "enforcement": "active",
+  "bypass_actors": [{"actor_type": "OrganizationAdmin", "bypass_mode": "always"}],
+  "conditions": {"ref_name": {"include": ["refs/tags/*.*"], "exclude": []}},
+  "rules": [{"type": "creation"}, {"type": "update"}, {"type": "deletion"}]
+}
+END
+id=$(gh api repos/Tuatara-Editor/tuatara/rulesets --jq '.[] | select(.name == "version tags") | .id')
+gh api repos/Tuatara-Editor/tuatara/rulesets/$id \
+  --jq '{target, enforcement, conditions, rules: [.rules[].type], bypass: [.bypass_actors[].actor_type]}'
+```
+
+**2. The repository**, public and empty, with no one else able to write to it.
+The second command names those who can.
+
+```sh
+gh repo create $repo --public --description "Tuatara's repositories for dnf, apt and pacman"
+gh repo view $repo --json visibility,isEmpty
+gh api repos/$repo/collaborators --jq '.[] | "\(.login) \(.role_name)"'
+```
+
+**3. Actions:** GitHub's own and the organisation's alone, pinned to a full
+commit, with a token that only reads.
+
+```sh
+gh api --method PUT repos/$repo/actions/permissions --input - <<'END'
+{"enabled": true, "allowed_actions": "selected", "sha_pinning_required": true}
+END
+gh api --method PUT repos/$repo/actions/permissions/selected-actions --input - <<'END'
+{"github_owned_allowed": true, "verified_allowed": false, "patterns_allowed": ["Tuatara-Editor/*"]}
+END
+gh api --method PUT repos/$repo/actions/permissions/workflow --input - <<'END'
+{"default_workflow_permissions": "read", "can_approve_pull_request_reviews": false}
+END
+gh api repos/$repo/actions/permissions
+gh api repos/$repo/actions/permissions/selected-actions
+gh api repos/$repo/actions/permissions/workflow
+```
+
+**4. *You:* sign the commits and push `main`,** then turn `Publish` off until
+there is a key; else it fails every six hours, with mail, which does no harm.
+
+```sh
+git rebase --root --exec 'git commit --amend --no-edit -S'
+git remote add origin git@github.com:$repo.git
+git push -u origin main
+gh workflow disable publish.yml --repo $repo
+gh api repos/$repo/commits --jq '.[] | "\(.commit.verification.verified) \(.commit.message | split("\n")[0])"'
+gh workflow list --all --repo $repo
+```
+
+**5. Rules for `main`:** a pull request whose three checks have passed, signed
+commits, no force push and no deletion. It asks for no approval: one person
+keeps this project, and nobody can approve their own pull request.
+
+```sh
+gh api --method POST repos/$repo/rulesets --input - <<'END'
+{
+  "name": "main",
+  "target": "branch",
+  "enforcement": "active",
+  "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}},
+  "rules": [
+    {"type": "deletion"},
+    {"type": "non_fast_forward"},
+    {"type": "required_linear_history"},
+    {"type": "required_signatures"},
+    {"type": "pull_request", "parameters": {
+      "required_approving_review_count": 0,
+      "dismiss_stale_reviews_on_push": false,
+      "require_code_owner_review": false,
+      "require_last_push_approval": false,
+      "required_review_thread_resolution": false,
+      "allowed_merge_methods": ["squash"]}},
+    {"type": "required_status_checks", "parameters": {
+      "strict_required_status_checks_policy": false,
+      "required_status_checks": [
+        {"context": "author / author"},
+        {"context": "sign-off / sign-off"},
+        {"context": "The scripts"}]}}
+  ]
+}
+END
+gh api repos/$repo/rules/branches/main --jq '.[] | {type, parameters}'
+```
+
+**6. The environment `signing`,** which only `main` may use.
+
+```sh
+gh api --method PUT repos/$repo/environments/signing --input - <<'END'
+{"deployment_branch_policy": {"protected_branches": false, "custom_branch_policies": true}}
+END
+gh api --method POST repos/$repo/environments/signing/deployment-branch-policies --input - <<'END'
+{"name": "main", "type": "branch"}
+END
+gh api repos/$repo/environments/signing --jq .deployment_branch_policy
+gh api repos/$repo/environments/signing/deployment-branch-policies --jq '[.branch_policies[].name]'
+```
+
+**7. Pages,** served by the workflow, from `main` alone. An answer that the
+branch is there already is fine.
+
+```sh
+gh api --method POST repos/$repo/pages --input - <<'END'
+{"build_type": "workflow"}
+END
+gh api --method PUT repos/$repo/environments/github-pages --input - <<'END'
+{"deployment_branch_policy": {"protected_branches": false, "custom_branch_policies": true}}
+END
+gh api --method POST repos/$repo/environments/github-pages/deployment-branch-policies --input - <<'END'
+{"name": "main", "type": "branch"}
+END
+gh api repos/$repo/pages --jq .build_type
+gh api repos/$repo/environments/github-pages/deployment-branch-policies --jq '[.branch_policies[].name]'
+```
+
+**8. *You:* make the key** (*The signing key*, above), type its passphrase, give
+GitHub the subkey, and put the second copy and the revocation certificate away.
+
+```sh
+./new-key.sh new DIR
+gh secret set SIGNING_KEY --env signing --repo $repo < FILE
+gh secret list --env signing --repo $repo
+rm -r "$(dirname FILE)"
+```
+
+**9. *You:* commit the public key,** with the fingerprint written for
+`@FINGERPRINT@` in this file, by a pull request, signed.
+
+```sh
+git switch -c key
+git add tuatara-repositories.asc README.md
+git commit -s -S -m "Add the repositories' public key"
+git push -u origin key && gh pr create --fill
+gh pr checks --watch
+git push origin key:main
+gh pr view key --json state --jq .state
+git switch main && git pull
+```
+
+**10. Publish,** and see the version served once the run has ended.
+
+```sh
+gh workflow enable publish.yml --repo $repo
+gh workflow run publish.yml --repo $repo
+gh run watch --repo $repo "$(gh run list --repo $repo --workflow publish.yml --limit 1 --json databaseId \
+  --jq '.[0].databaseId')"
+curl -fsS https://tuatara-editor.github.io/tuatara-repositories/version
+```
+
+**11. *You:* Tuatara's README and manual.** Write the fingerprint in place of
+`@FINGERPRINT@` in both and publish them by a signed pull request there, not
+before the site is served. This shows that none is left:
+
+```sh
+for file in README.org doc/manual/20-making-it-your-own.org; do
+  curl -fsS https://raw.githubusercontent.com/Tuatara-Editor/tuatara/main/$file | grep -c @FINGERPRINT@
+done
+```
 
 ## Licence
 

@@ -5,12 +5,17 @@
 #                                needs gpg and python3, no network: GitHub, the site and gh are stood in for
 #        ./test.sh make          small packages made, signed and checked in containers (podman, and the
 #                                network for the tools)
-#        ./test.sh docs FILE...  the key lines of Tuatara's README or manual, run as they are written
+#        ./test.sh docs FILE...  the key lines of Tuatara's README or manual, run as they are written; with
+#                                podman, what they put in place is judged by apt, rpm and pacman too
 # SUBJECT is the directory holding the scripts tried, this one unless set.
+# one test counts in a shell of its own
+# shellcheck disable=SC2030,SC2031
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 subject="${SUBJECT:-$here}"
 T="$(mktemp -d /tmp/tr.XXXXXX)"
+# where new-key.sh is told to work: it takes nothing but memory, which /tmp need not be
+run="$(mktemp -d /dev/shm/tr-run.XXXXXX)"
 passed=0 failed=0
 project=repos/Tuatara-Editor/tuatara
 
@@ -18,10 +23,45 @@ cleanup() {
   local home
   while IFS= read -r home; do
     GNUPGHOME="$home" gpgconf --kill gpg-agent 2>/dev/null || true
-  done < <(find "$T" -type d -name private-keys-v1.d -printf '%h\n' 2>/dev/null)
-  rm -rf "$T" 2>/dev/null || true
+  done < <(find "$T" "$run" -type d -name private-keys-v1.d -printf '%h\n' 2>/dev/null)
+  rm -rf "$T" "$run" 2>/dev/null || true
 }
 trap cleanup EXIT
+
+# Nothing here may ask whoever runs it for a passphrase. There is no terminal or display for gpg to ask on, each
+# keyring's agent is told of a stand-in window before gpg first uses it, and the stand-in, closed at once, notes
+# that it was asked.
+unset GPG_TTY DISPLAY WAYLAND_DISPLAY
+exec < /dev/null
+mkdir "$T/fence"
+cat > "$T/fence/pinentry" <<FENCE
+#!/bin/sh
+echo asked >> "$T/asked"
+echo OK
+while read -r command rest; do
+  case "\$command" in
+    GETPIN|CONFIRM) echo "ERR 83886179 Operation cancelled <Pinentry>" ;;
+    BYE) echo OK; exit ;;
+    *) echo OK ;;
+  esac
+done
+FENCE
+cat > "$T/fence/gpg" <<FENCE
+#!/bin/sh
+home="\${GNUPGHOME:-}" previous=""
+for arg; do
+  [ "\$previous" != --homedir ] || home="\$arg"
+  previous="\$arg"
+done
+if [ -d "\$home" ] && [ ! -e "\$home/gpg-agent.conf" ]; then
+  echo "pinentry-program $T/fence/pinentry" > "\$home/gpg-agent.conf"
+fi
+exec env -u DBUS_SESSION_BUS_ADDRESS -u GPG_TTY -u DISPLAY -u WAYLAND_DISPLAY "$(command -v gpg)" "\$@"
+FENCE
+chmod +x "$T/fence/gpg" "$T/fence/pinentry"
+# new-key.sh takes the stand-in too, where a test gives it no window of its own
+export PATH="$T/fence:$PATH" PINENTRY="$T/fence/pinentry"
+
 # no test may touch the keyring of whoever runs it
 export GNUPGHOME="$T/no-keyring"
 mkdir -m 700 "$GNUPGHOME"
@@ -85,7 +125,22 @@ copy_subject() {
   mkdir -p "$1"
   cp "$subject/update.sh" "$subject/new-key.sh" "$1/"
   cp "$T/keys/repository.asc" "$1/tuatara-repositories.asc"
-  cp "$T/keys/signer.asc" "$1/tuatara-release-signer.asc"
+  signer_of "$1" signer
+}
+
+# make the key NAME the one tags are signed with for the scripts in $1: its public half, and its fingerprint
+signer_of() {
+  cp "$T/keys/$2.asc" "$1/tuatara-release-signer.asc"
+  sed -i "s/^signer_fingerprint=.*/signer_fingerprint=$(fingerprint_of "$T/keys/$2")/" "$1/update.sh"
+}
+
+# a gpg that has to ask for a passphrase reaches the stand-in, and not the system's own window
+fence_holds() {
+  local home
+  home="$(mktemp -d "$T/fenced.XXXXXX")"
+  [ -z "${GPG_TTY:-}${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && [ ! -t 0 ] &&
+    ! gpg --homedir "$home" --batch --quick-generate-key fenced ed25519 cert never &&
+    [ -e "$T/asked" ] && rm "$T/asked"
 }
 
 # ---- GitHub, the site and gh, stood in for --------------------------------
@@ -243,13 +298,17 @@ test_tag() {
   refused "an annotated tag not signed" "is not signed with the key" fetch
   world; tag 0.90.77 "$commit" other
   refused "a tag signed with another key" "is not signed with the key" fetch
+  world; cat "$T/keys/signer.asc" "$T/keys/other.asc" > "$R/tuatara-release-signer.asc"
+  refused "a second key among the signers" "alone" fetch
+  world; cp "$T/keys/other.asc" "$R/tuatara-release-signer.asc"; tag 0.90.77 "$commit" other
+  refused "another key in the signer's place" "alone" fetch
   world; tag 0.90.77 "$commit" signer 0.90.76
   refused "an older version's signed tag under a newer name" "names another version" fetch
   world; sed -i "s/^object ./object 0/" "$T/payload"; tag_json 0.90.77
   refused "a tag changed after signing" "is not signed with the key" fetch
-  world; cp "$T/keys/revoked.asc" "$R/tuatara-release-signer.asc"; tag 0.90.77 "$commit" revoked_before
+  world; signer_of "$R" revoked; tag 0.90.77 "$commit" revoked_before
   refused "a tag signed with a revoked key" "expired or is revoked" fetch
-  world; cp "$T/keys/expired.asc" "$R/tuatara-release-signer.asc"
+  world; signer_of "$R" expired
   faked='20200101T000000!' tag 0.90.77 "$commit" expired
   refused "a tag signed with a key that has ended" "expired or is revoked" fetch
   world; printf '%040d\n' 3 > "$FIX/built-from/0.90.77"
@@ -288,6 +347,8 @@ test_order() {
   passes "the newest published, no draft and no pre-release from 1.0" fetched_all
   world; releases 0.91.0:draft; refused "no release published" "no release is published" fetch
   world; refused "a version given that is none" "is no version" fetch --release '../x'
+  world; refused "a site not served over https" "does not answer" \
+    env SITE_URL="http://example.invalid" "$R/update.sh" fetch "$FIX/work"
 }
 
 # ---- the key in the signing step, the site, the key's end -----------------
@@ -309,6 +370,17 @@ test_load_key() {
   refused "a revoked key" "has no subkey that signs" load "$T/keys/revoked.secret"
 }
 
+# rpm_like FILE HEADER BODY [LEAD]  a file laid out as an rpm is: a lead, a signature header holding HEADER, and
+# BODY after it
+rpm_like() {
+  python3 -I -c '
+import sys
+path, header, body, lead = sys.argv[1:]
+header = header.encode()
+data = lead.encode().ljust(96, b"\0") + b"\x8e\xad\xe8\x01" + bytes(8) + len(header).to_bytes(4, "big") + header
+open(path, "wb").write(data + bytes(-len(data) % 8) + body.encode())' "$1" "$2" "$3" "${4:-lead}"
+}
+
 # a site as update.sh make leaves it, made of stand-ins
 site() {
   local d="$FIX/made" file
@@ -318,7 +390,10 @@ site() {
   cp "$d/packages/version" "$d/site/version"
   cp "$R/tuatara-repositories.asc" "$d/site/"
   while read -r file; do echo "$file" > "$d/packages/$file"; done < <(packages 0.90.77)
-  cp "$d"/packages/*.rpm "$d/site/rpm/"
+  for file in "$d"/packages/*.rpm; do
+    rpm_like "$file" digests "${file##*/}"
+    rpm_like "$d/site/rpm/${file##*/}" "digests and a signature" "${file##*/}"
+  done
   cp "$d"/packages/*.deb "$d/site/deb/"
   cp "$d"/packages/*.zst "$d/site/arch/x86_64/"
   touch "$d"/site/deb/{InRelease,Packages,Packages.gz} "$d"/site/rpm/repodata/repomd.xml{,.asc} \
@@ -332,9 +407,10 @@ checked() {
 }
 
 test_site() {
-  local deb
+  local deb rpm
   world
   deb="$(packages 0.90.77 | grep amd64)"
+  rpm="$(packages 0.90.77 | grep 'x86_64.rpm')"
   site; passes "the files expected" checked
   site; echo x > "$FIX/made/site/rpm/extra"; refused "a file not expected" "rpm/extra" checked
   site; echo x > "$FIX/made/site/.hidden"; refused "a hidden file" ".hidden" checked
@@ -345,6 +421,14 @@ test_site() {
   site; echo 1.0 > "$FIX/made/site/version"; refused "another version" "another version" checked
   site; cp "$T/keys/repository.secret" "$FIX/made/site/deb/Packages"
   refused "a private key in a list" "holds a private key" checked
+  site; cp "$T/keys/repository.secret" "$FIX/made/site/rpm/$rpm"
+  refused "a key in an rpm's place" "not the file fetched" checked
+  site; rpm_like "$FIX/made/site/rpm/$rpm" signed changed; refused "an rpm with other contents" "not the file" checked
+  site; rpm_like "$FIX/made/site/rpm/$rpm" signed "$rpm" other; refused "an rpm with another lead" "not the file" checked
+  site; rpm_like "$FIX/made/site/rpm/$rpm" "$(cat "$T/keys/repository.secret")" "$rpm"
+  refused "a key in an rpm's signature header" "not the file" checked
+  site; rpm_like "$FIX/made/site/rpm/$rpm" "$(printf '%070000d' 0)" "$rpm"
+  refused "an rpm's signature header of no likely size" "not the file" checked
 }
 
 key_end() {
@@ -362,6 +446,86 @@ test_key_check() {
     --quick-set-expire "$(fingerprint_of "$T/keys/endless")" 0 '*'
   GNUPGHOME="$T/keys/endless" gpg -q --batch --armor --export > "$T/keys/endless.asc"
   refused "a subkey without an end" "no end date" key_end endless
+  # a second subkey with long to live, revoked: the one left is what counts
+  key withdrawn 30d
+  GNUPGHOME="$T/keys/withdrawn" gpg -q --batch --pinentry-mode loopback --passphrase '' \
+    --quick-add-key "$(fingerprint_of "$T/keys/withdrawn")" ed25519 sign 5y
+  printf 'key 2\nrevkey\ny\n0\n\ny\nsave\n' | GNUPGHOME="$T/keys/withdrawn" gpg -q --no-tty --pinentry-mode loopback \
+    --passphrase '' --command-fd 0 --status-fd 2 --edit-key "$(fingerprint_of "$T/keys/withdrawn")" 2> "$T/key.log"
+  GNUPGHOME="$T/keys/withdrawn" gpg -q --batch --armor --export > "$T/keys/withdrawn.asc"
+  refused "a revoked subkey does not put the end off" "renew it" key_end withdrawn
+}
+
+# the signed lists and packages of $FIX/made, checked as make checks them; rpm is stood in for
+signed() {
+  printf '#!/bin/sh\necho "Header V4 EdDSA/SHA512 Signature, key ID x: OK"\n' > "$T/bin/rpmkeys"
+  chmod +x "$T/bin/rpmkeys"
+  GNUPGHOME="$(mktemp -d "$T/check.XXXXXX")" PATH="$T/bin:$PATH" \
+    bash -c '. "$1"; check_signatures "$2" "$2/rpmdb"' _ "$R/update.sh" "$FIX/made/site"
+}
+
+sign_site() {
+  local s="$FIX/made/site" file
+  site
+  for file in "$s"/rpm/repodata/repomd.xml "$s"/arch/x86_64/{tuatara.db,tuatara.files,*.zst}; do
+    echo "${file##*/}" > "$file"
+  done
+  echo InRelease > "$FIX/made/release"
+  (
+    export GNUPGHOME="$T/keys/repository"
+    gpg -q --batch --yes --armor --detach-sign "$s/rpm/repodata/repomd.xml"
+    gpg -q --batch --yes --clearsign -o "$s/deb/InRelease" "$FIX/made/release"
+    for file in "$s"/arch/x86_64/{tuatara.db,tuatara.files,*.zst}; do
+      gpg -q --batch --yes --detach-sign -o "$file.sig" "$file"
+    done
+  )
+}
+
+test_signatures() {
+  local file
+  world
+  sign_site
+  passes "every signature good" signed
+  for file in rpm/repodata/repomd.xml arch/x86_64/tuatara.db arch/x86_64/tuatara.files \
+              "arch/x86_64/$(packages 0.90.77 | grep zst)"; do
+    sign_site; echo changed >> "$FIX/made/site/$file"
+    refused "$file changed after signing" "${file##*/}" signed
+  done
+  sign_site; sed -i 's/^InRelease$/changed/' "$FIX/made/site/deb/InRelease"
+  refused "InRelease changed after signing" "InRelease does not verify" signed
+}
+
+# make with a podman that only notes how it was asked to run
+container_asked() {
+  local made="$FIX/made"
+  mkdir -p "$made/packages" "$T/engine"
+  echo 0.90.77 > "$made/packages/version"
+  printf '#!/bin/sh\nprintf "%%s\\n" "$@" > "%s"\nexit 1\n' "$T/engine/args" > "$T/engine/podman"
+  chmod +x "$T/engine/podman"
+  rm -f "$T/engine/args"
+  PATH="$T/engine:$PATH" SIGNING_KEY=the-secret "$R/update.sh" make "$made" || true
+  grep -qx -- --network=none "$T/engine/args" && grep -qx '/keys:mode=700' "$T/engine/args" &&
+    ! grep -q -e the-secret -e SIGNING_KEY "$T/engine/args"
+}
+
+# what curl is given by https_curl
+https_alone() {
+  mkdir -p "$T/noted"
+  printf '#!/bin/sh\nprintf "%%s " "$@"\n' > "$T/noted/curl"
+  chmod +x "$T/noted/curl"
+  PATH="$T/noted:$PATH" bash -c '. "$1"; https_curl x' _ "$R/update.sh" |
+    grep -q -- '--proto =https --proto-redir =https '
+}
+
+not_https() {
+  bash -c '. "$1"; https_curl "file://$1"' _ "$R/update.sh"
+}
+
+test_cut_off() {
+  world
+  passes "the signing container has no network, the key in memory and not in its arguments" container_asked
+  passes "downloads and redirects over https alone" https_alone
+  refused "a file that is not served over https" "rotocol" not_https
 }
 
 # ---- new-key.sh -----------------------------------------------------------
@@ -393,13 +557,13 @@ PY
 }
 
 new_key() {
-  PINENTRY="$T/bin/$1" XDG_RUNTIME_DIR="$T/run" "$R/new-key.sh" "$2" "$3"
+  PINENTRY="$T/bin/$1" XDG_RUNTIME_DIR="$run" "$R/new-key.sh" "$2" "$3"
 }
 
 # the subkey export left in memory signs with no passphrase and holds no primary; gpg alone is the judge
 good_subkey() {
   local file home
-  file="$(echo "$T"/run/tuatara-subkey.*/signing-subkey.asc)"
+  file="$(echo "$run"/tuatara-subkey.*/signing-subkey.asc)"
   home="$(mktemp -d "$T/judge.XXXXXX")"
   GNUPGHOME="$home" gpg -q --batch --import "$file" &&
     echo | GNUPGHOME="$home" gpg --batch --pinentry-mode error --sign > /dev/null &&
@@ -427,16 +591,16 @@ made_key() {
   new_key good new "$FIX/offline" && locked "$FIX/offline" && good_subkey &&
     [ "$(gpg --batch --with-colons --show-keys "$R/tuatara-repositories.asc" | grep -c '^pub')" = 1 ] &&
     [ ! -e "$FIX/offline/signing-subkey.asc" ] &&
-    [ -z "$(find "$T/run" -name 'tuatara-key.*')" ]
+    [ -z "$(find "$run" -name 'tuatara-key.*')" ]
 }
 
 # new with the window $1 fails, leaves nothing at DIR or in memory and the public key as it was
 nothing_made() {
   local before status=0
-  rm -rf "$T"/run/tuatara-*
+  rm -rf "$run"/tuatara-*
   before="$(sha256sum < "$R/tuatara-repositories.asc")"
   new_key "$1" new "$FIX/offline" || status=$?
-  if [ -e "$FIX/offline" ] || [ -n "$(find "$T/run" -name 'tuatara-*')" ] ||
+  if [ -e "$FIX/offline" ] || [ -n "$(find "$run" -name 'tuatara-*')" ] ||
      [ "$(sha256sum < "$R/tuatara-repositories.asc")" != "$before" ]; then
     echo "something was left"
     return 0
@@ -469,14 +633,13 @@ renewed() {
 }
 
 exported() {
-  rm -rf "$T"/run/tuatara-subkey.*
+  rm -rf "$run"/tuatara-subkey.*
   new_key "$1" export "$FIX/offline" && good_subkey
 }
 
 # shellcheck disable=SC2016
 test_new_key() {
   world
-  mkdir -m 700 "$T/run"
   window good secret secret
   window closed secret cancel
   window empty secret ""
@@ -494,7 +657,7 @@ test_new_key() {
   window wrong wrong ""
   GNUPGHOME="$FIX/offline" gpgconf --kill gpg-agent
   refused "an export without the passphrase" "" exported wrong
-  passes "no secret left by the export that failed" test -z "$(find "$T/run" -name 'tuatara-*')"
+  passes "no secret left by the export that failed" test -z "$(find "$run" -name 'tuatara-*')"
   window keep secret secret
   refused "an export that keeps the passphrase" "still has a passphrase" exported keep
   passes "renewed" renewed "$FIX/offline"
@@ -509,13 +672,19 @@ test_new_key() {
     "$(command -v gpg)" > "$T/idle/gpg"
   chmod +x "$T/idle/gpg"
   refused "a renewal that changed nothing" "does not end two years from today" \
-    env PATH="$T/idle:$PATH" XDG_RUNTIME_DIR="$T/run" "$R/new-key.sh" renew "$T/keys/idle"
+    env PATH="$T/idle:$PATH" XDG_RUNTIME_DIR="$run" "$R/new-key.sh" renew "$T/keys/idle"
 
   # one's own keyring, by another name of the same directory
   mkdir -p "$T/home/.gnupg"
   ln -sfn "$T/home" "$T/alias"
   refused "one's own keyring through a link" "not in your own keyring" \
-    env HOME="$T/home" XDG_RUNTIME_DIR="$T/run" "$R/new-key.sh" export "$T/alias/.gnupg"
+    env HOME="$T/home" XDG_RUNTIME_DIR="$run" "$R/new-key.sh" export "$T/alias/.gnupg"
+  mkdir -p "$T/disk"
+  printf '#!/bin/sh\necho ext2/ext3\n' > "$T/disk/stat"
+  chmod +x "$T/disk/stat"
+  refused "a directory for the work that is on a disk" "is not in memory" \
+    env PATH="$T/disk:$PATH" XDG_RUNTIME_DIR="$T" "$R/new-key.sh" new "$FIX/never"
+  passes "nothing made then" test ! -e "$FIX/never"
   refused "no memory to work in" "cannot be written" \
     env XDG_RUNTIME_DIR="$T/absent" "$R/new-key.sh" new "$FIX/never"
 }
@@ -527,16 +696,56 @@ line_of() {
   grep -nF -- "$1" "$subject/README.md" | head -n 1 | cut -d: -f1
 }
 
-# shellcheck disable=SC2016  # the backquotes are those of the page
+# the number of the last line of README.md holding $1
+last_line_of() {
+  grep -nF -- "$1" "$subject/README.md" | tail -n 1 | cut -d: -f1
+}
+
 protected_before_the_secret() {
   local tags branch secret
-  tags="$(line_of 'tag ruleset')" branch="$(line_of 'a ruleset for `main`')" secret="$(line_of 'Only now make the key')"
+  tags="$(line_of '"name": "version tags"')" branch="$(line_of '"name": "main"')"
+  secret="$(last_line_of 'gh secret set SIGNING_KEY')"
   [ -n "$tags" ] && [ -n "$branch" ] && [ -n "$secret" ] && [ "$tags" -lt "$secret" ] && [ "$branch" -lt "$secret" ]
+}
+
+# whether the setup's commands send JSON that reads, and the rules for main ask for no other person and for the
+# checks by the names the workflows give them
+rules_hold() {
+  python3 -I - "$subject" <<'PY'
+import json, re, sys
+page = open(sys.argv[1] + "/README.md").read()
+sent = [json.loads(body) for body in re.findall(r"<<'END'\n(.*?)\nEND\n", page, re.S)]
+rules = {r["name"]: r for r in sent if "rules" in r}
+main = {r["type"]: r.get("parameters", {}) for r in rules["main"]["rules"]}
+assert {"pull_request", "required_signatures", "non_fast_forward", "deletion"} <= set(main)
+assert main["pull_request"]["required_approving_review_count"] == 0
+checks = {c["context"] for c in main["required_status_checks"]["required_status_checks"]}
+assert checks == {"author / author", "sign-off / sign-off", "The scripts"}
+assert "name: The scripts\n" in open(sys.argv[1] + "/.github/workflows/tests.yml").read()
+jobs = open(sys.argv[1] + "/.github/workflows/checks.yml").read()
+assert "\n  author:\n" in jobs and "\n  sign-off:\n" in jobs
+tags = rules["version tags"]
+assert tags["target"] == "tag" and {r["type"] for r in tags["rules"]} == {"creation", "update", "deletion"}
+PY
+}
+
+# a fingerprint that is not the key's only warns on a pull request, and fails anywhere else
+warns_on_a_pr() {
+  echo 0123456789ABCDEF0123456789ABCDEF01234567 > "$T/written"
+  (
+    GITHUB_EVENT_NAME=push failed=0
+    fingerprint_written page "$T/written" > /dev/null
+    [ "$failed" = 1 ] || exit 1
+    GITHUB_EVENT_NAME=pull_request failed=0
+    fingerprint_written page "$T/written" > "$T/warned"
+    [ "$failed" = 0 ] && grep -q '^::warning::' "$T/warned"
+  )
 }
 
 # shellcheck disable=SC2016
 test_pages() {
   passes "the setup protects the tags and main before there is a secret" protected_before_the_secret
+  passes "the rules the setup sends" rules_hold
   passes "a stolen key means a new primary" test -z "$(line_of revkey)"
   passes "gpgcheck=1 is said to stay" test -n "$(line_of '`gpgcheck=1` in the Fedora lines there must stay')"
   passes "a second copy and the revocation certificate" test -n "$(line_of 'openpgp-revocs.d')"
@@ -544,6 +753,9 @@ test_pages() {
     "$(gpg --batch --with-colons --show-keys "$subject/tuatara-release-signer.asc" |
          awk -F: '$1 == "pub" { p = 1; next } $1 == "fpr" && p { print $10; p = 0 }')" \
     = 9938B239826B86238AF8FCD8174D492DDF3F6B9D
+  passes "update.sh names that key and no other" \
+    grep -qx signer_fingerprint=9938B239826B86238AF8FCD8174D492DDF3F6B9D "$subject/update.sh"
+  passes "a wrong fingerprint in Tuatara's documents warns on a pull request" warns_on_a_pr
 }
 
 # ---- the key lines of Tuatara's README or manual --------------------------
@@ -576,7 +788,55 @@ installs() {
     wget() { cp "$served" "$2"; }
     eval "$(sed -e "s|/etc/|$root/etc/|g" -e "s/@FINGERPRINT@\|\<[0-9A-F]\{40\}\>/$(fingerprint_of "$T/keys/repository")/g" "$1")"
   ) > /dev/null 2>&1 || true
-  [ -n "$(find "$root/etc" -type f)" ]
+  rm -f "$T/put"
+  find "$root/etc" -type f -exec cp {} "$T/put" \;
+  [ -f "$T/put" ]
+}
+
+# nothing is put in place, or the very octets that the right key alone puts there
+right_or_nothing() {
+  ! installs "$1" "$2" || cmp "$T/put" "$T/canonical"
+}
+
+# fingerprint_written FILE BLOCK...  count the check of the fingerprint written in the blocks of FILE; on a pull
+# request it only warns, as a new key comes here before Tuatara's README names it
+fingerprint_written() {
+  local file="$1"
+  shift
+  if written_right "$@"; then
+    passed=$((passed + 1))
+  elif [ "${GITHUB_EVENT_NAME:-}" = pull_request ]; then
+    echo "::warning::$file names another fingerprint than the key here"
+  else
+    failed=$((failed + 1))
+    echo "FAILED: $file: the fingerprint written is the repository's key's"
+  fi
+}
+
+# the files a site could serve in place of the key, into $T/served: those that hold another key in some way
+hostile_files() {
+  local s="$T/served" right="$T/keys/repository.asc" other="$T/keys/other.asc" both
+  mkdir -p "$s"
+  cp "$other" "$s/other"
+  : > "$s/empty"
+  cat "$right" "$T/keys/other.secret" > "$s/with-secret"
+  cat "$right" "$other" > "$s/two-blocks"
+  cat "$other" "$right" > "$s/two-blocks-reversed"
+  both="$(mktemp -d "$T/both.XXXXXX")"
+  GNUPGHOME="$both" gpg -q --batch --import "$s/two-blocks"
+  GNUPGHOME="$both" gpg -q --batch --armor --export > "$s/two-keys"
+  { cat "$other"; echo between; cat "$right"; } > "$s/text-between"
+  { cat "$right"; echo between; cat "$other"; } > "$s/text-between-after"
+  { sed '1s/^/ /' "$other"; cat "$right"; } > "$s/indented"
+  { sed '1s/^/\t/' "$other"; cat "$right"; } > "$s/tabbed"
+  { cat "$right"; sed '1s/^/ /' "$other"; } > "$s/indented-after"
+  { sed 's/^/ /' "$other"; cat "$right"; } > "$s/all-indented"
+  { sed '1s/$/  /' "$other"; cat "$right"; } > "$s/trailing-space"
+  { sed '1a Comment: x\nUnknown-Header: y' "$other"; cat "$right"; } > "$s/odd-headers"
+  { sed 's/$/\r/' "$other"; cat "$right"; } > "$s/crlf"
+  { gpg --batch --dearmor < "$other"; cat "$right"; } > "$s/binary-before"
+  { cat "$right"; gpg --batch --dearmor < "$other"; } > "$s/binary-after"
+  { gpg --batch --dearmor < "$right"; cat "$other"; } > "$s/armoured-after-binary"
 }
 
 # whether each fingerprint written in the files is that of the key committed here, or none is written yet
@@ -600,25 +860,30 @@ removal_holds() {
 }
 
 test_docs() {
-  local file dir block count remove wrong
-  cat "$T/keys/repository.asc" "$T/keys/other.asc" > "$T/two-blocks"
-  dir="$(mktemp -d "$T/both.XXXXXX")"
-  GNUPGHOME="$dir" gpg -q --batch --import "$T/two-blocks"
-  GNUPGHOME="$dir" gpg -q --batch --armor --export > "$T/two-keys"
-  cat "$T/keys/repository.asc" "$T/keys/other.secret" > "$T/with-secret"
-  : > "$T/empty"
+  local file dir block count remove wrong judged=0
+  hostile_files
   mkdir -m 700 "$T/none"
+  mkdir "$T/judged"
   for file in "$@"; do
     dir="$(mktemp -d "$T/blocks.XXXXXX")"
     passes "$file has the section" blocks "$file" "$dir"
-    passes "$file: the fingerprint written is the repository's key's" written_right "$dir"/*
+    fingerprint_written "$file" "$dir"/*
     count=0
     for block in "$dir"/*; do
       grep -qs -- '--show-keys --with-colons' "$block" || continue
       count=$((count + 1))
       passes "$file: the right key is put in place" installs "$block" "$T/keys/repository.asc"
-      for wrong in keys/other.asc two-keys two-blocks with-secret empty; do
-        passes "$file: not put in place, ${wrong##*/}" not_installs "$block" "$T/$wrong"
+      cp "$T/put" "$T/canonical"
+      for wrong in other two-keys two-blocks with-secret empty; do
+        passes "$file: not put in place, $wrong" not_installs "$block" "$T/served/$wrong"
+      done
+      for wrong in "$T"/served/*; do
+        rm -f "$T/put"
+        passes "$file: the right key or nothing, ${wrong##*/}" right_or_nothing "$block" "$wrong"
+        if [ -f "$T/put" ]; then
+          judged=$((judged + 1))
+          cp "$T/put" "$T/judged/$judged-${wrong##*/}"
+        fi
       done
     done
     passes "$file: Fedora's and Ubuntu's lines compare the fingerprint" test "$count" = 2
@@ -629,6 +894,77 @@ test_docs() {
     passes "$file: removing on Arch takes the packages kept, signed with the key that goes" \
       grep -qsF '/var/cache/pacman/pkg/tuatara-*' "${remove:-/dev/null}"
   done
+  if command -v podman > /dev/null; then
+    test_readers
+  else
+    echo "Without podman, not judged by apt, rpm and pacman"
+  fi
+}
+
+# ---- what apt, rpm and pacman themselves read ------------------------------
+
+ubuntu=docker.io/library/ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db
+arch=docker.io/library/archlinux@sha256:e43f1fd80e073992c5f173efbbbf65144170bf60aeb7369940087d63eacea8f4
+
+# a flat apt repository and a pacman database in $1, both empty and signed with the key NAME
+empty_repositories() {
+  mkdir -p "$1"
+  : > "$1/Packages"
+  printf 'Date: Thu, 01 Jan 2026 00:00:00 UTC\nSHA256:\n %s 0 Packages\n' \
+    "$(sha256sum < "$1/Packages" | cut -d' ' -f1)" > "$1/Release"
+  tar -czf "$1/tuatara.db" --files-from /dev/null
+  GNUPGHOME="$T/keys/$2" gpg -q --batch --clearsign -o "$1/InRelease" "$1/Release"
+  GNUPGHOME="$T/keys/$2" gpg -q --batch --detach-sign -o "$1/tuatara.db.sig" "$1/tuatara.db"
+}
+
+# judge IMAGE PROGRAM  the program, run in a container with no network, /judged holding what was put in place,
+# /served the hostile files, /right and /hostile the two repositories
+judge() {
+  podman run --rm --network=none --security-opt label=disable -e right="$(fingerprint_of "$T/keys/repository")" \
+    -v "$T/judged:/judged:ro" -v "$T/served:/served:ro" -v "$T/right:/right:ro" -v "$T/hostile:/hostile:ro" \
+    "$1" bash -c "$2"
+}
+
+# shellcheck disable=SC2016  # the programs in quotes are run in the containers
+test_readers() {
+  empty_repositories "$T/right" repository
+  empty_repositories "$T/hostile" other
+  cp "$T/canonical" "$T/judged/0-the-right-key"
+  passes "apt takes the right key's list and no other with each file put in place" judge "$ubuntu" '
+    read_with() {
+      echo "deb [signed-by=$1] file:$2 ./" > /etc/apt/sources.list
+      rm -rf /etc/apt/sources.list.d/* /var/lib/apt/lists/*
+      apt-get update -o APT::Update::Error-Mode=any > /tmp/log 2>&1
+    }
+    for key in /judged/*; do
+      cp "$key" /tmp/key.asc
+      read_with /tmp/key.asc /right || { echo "$key: the true list refused"; cat /tmp/log; exit 1; }
+      ! read_with /tmp/key.asc /hostile || { echo "$key: the hostile list taken"; exit 1; }
+    done'
+  passes "rpm trusts the right key alone with each file put in place" judge \
+    "$(sed -n 's/^image=//p' "$subject/update.sh")" '
+    for key in /judged/*; do
+      rm -rf /tmp/db
+      rpmkeys --dbpath /tmp/db --import "$key" || exit 1
+      trusted=$(rpmkeys --dbpath /tmp/db --list | cut -d" " -f1)
+      [ "$trusted" = "${right,,}" ] || { echo "$key: rpm trusts $trusted"; exit 1; }
+    done'
+  passes "pacman takes the right key's list and no other, whatever file it is given" judge "$arch" '
+    pacman-key --init > /dev/null 2>&1
+    read_from() {
+      rm -rf /tmp/db; mkdir /tmp/db
+      printf "[options]\nArchitecture = x86_64\n[tuatara]\nSigLevel = Required\nServer = file://%s\n" "$1" > /tmp/conf
+      pacman --config /tmp/conf --dbpath /tmp/db -Sy > /tmp/log 2>&1
+    }
+    cp -a /etc/pacman.d/gnupg /tmp/fresh
+    for key in /served/*; do
+      rm -rf /etc/pacman.d/gnupg; cp -a /tmp/fresh /etc/pacman.d/gnupg
+      pacman-key --add "$key" > /dev/null 2>&1
+      pacman-key --lsign-key "$right" > /dev/null 2>&1
+      ! read_from /hostile || { echo "$key: the hostile list taken"; exit 1; }
+      gpg --homedir /etc/pacman.d/gnupg --list-keys "$right" > /dev/null 2>&1 || continue
+      read_from /right || { echo "$key: the true list refused"; cat /tmp/log; exit 1; }
+    done'
 }
 
 # ---- the whole of make, in containers -------------------------------------
@@ -691,6 +1027,11 @@ test_make() {
 
 mode="${1:-}"
 [ $# = 0 ] || shift
+passes "no trial can start the system's own passphrase window" fence_holds
+if [ "$failed" != 0 ]; then
+  echo "Passed: $passed, failed: $failed"
+  exit 1
+fi
 case "$mode" in
   "")
     stand_ins
@@ -707,6 +1048,8 @@ case "$mode" in
     test_load_key
     test_site
     test_key_check
+    test_signatures
+    test_cut_off
     test_new_key
     test_pages
     ;;
@@ -717,5 +1060,9 @@ case "$mode" in
     ;;
   *) echo "Usage: ./test.sh [make | docs FILE...]" >&2; exit 2 ;;
 esac
+if [ -e "$T/asked" ]; then
+  failed=$((failed + 1))
+  echo "FAILED: a trial asked for a passphrase without a window of its own"
+fi
 echo "Passed: $passed, failed: $failed"
 [ "$failed" = 0 ]
