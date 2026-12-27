@@ -872,6 +872,15 @@ wrong_key_told() {
   [[ "$said" == *"Not Tuatara's key"* ]]
 }
 
+# whether the block $1, run with a clock behind the key's making, puts nothing in place and says why
+# shellcheck disable=SC2329  # the stand-in is called by the block
+clock_behind_told() (
+  gpg() { command gpg --faked-system-time 20200101T000000 "$@"; }
+  ! installs "$1" "$T/keys/repository.asc" || return 1
+  said="$(said_when_sudo_fails "$1" "$T/keys/repository.asc")"
+  [[ "$said" == *"newer than your clock"* && "$said" != *"Not Tuatara"* ]]
+)
+
 # what the block $1 prints when the site serves the file $2 and sudo fails
 # shellcheck disable=SC2329  # the stand-ins are called by the block
 said_when_sudo_fails() (
@@ -908,6 +917,7 @@ test_docs() {
       count=$((count + 1))
       passes "$file: sudo failing is not called a wrong key" sudo_failing_is_no_wrong_key "$block"
       passes "$file: a wrong key is called so" wrong_key_told "$block" "$T/served/other"
+      passes "$file: a clock behind the key is told" clock_behind_told "$block"
       passes "$file: the right key is put in place" installs "$block" "$T/keys/repository.asc"
       cp "$T/put" "$T/canonical"
       for wrong in other two-keys two-blocks with-secret empty; do
