@@ -13,7 +13,7 @@ here. Tuatara's README has each system's commands.
 | `arch/`  | Arch and those built on it  | x86_64           |
 
 They are served from <https://tuatara-editor.github.io/tuatara-repositories>.
-Fingerprint of the signing key: `@FINGERPRINT@`
+Fingerprint of the signing key: `6F4309AAB2F1E4B9B48F3E0B8813D64100DA414C`
 
 ## How they are made
 
