@@ -162,19 +162,12 @@ gh repo view $repo --json visibility,isEmpty
 gh api repos/$repo/collaborators --jq '.[] | "\(.login) \(.role_name)"'
 ```
 
-**3. Actions:** GitHub's own and those of this organisation alone, which need no
-naming, pinned to a full commit, with a token that only reads.
+**3. Actions** are the organisation's to rule: GitHub's own and those of this
+organisation alone, pinned to a full commit, with a token that only reads. See
+that the repository follows it: `selected`, `true` for pinning, no patterns,
+`read`.
 
 ```sh
-gh api --method PUT repos/$repo/actions/permissions --input - <<'END'
-{"enabled": true, "allowed_actions": "selected", "sha_pinning_required": true}
-END
-gh api --method PUT repos/$repo/actions/permissions/selected-actions --input - <<'END'
-{"github_owned_allowed": true, "verified_allowed": false, "patterns_allowed": []}
-END
-gh api --method PUT repos/$repo/actions/permissions/workflow --input - <<'END'
-{"default_workflow_permissions": "read", "can_approve_pull_request_reviews": false}
-END
 gh api repos/$repo/actions/permissions
 gh api repos/$repo/actions/permissions/selected-actions
 gh api repos/$repo/actions/permissions/workflow
