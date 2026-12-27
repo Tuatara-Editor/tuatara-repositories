@@ -852,6 +852,38 @@ written_right() {
   [ "$written" = "$ours" ]
 }
 
+# whether every $( of the block $1 is closed on its own line: bash 5.3 fails on a longer one when it is pasted
+# at the prompt, though not when it runs a script
+pasted_whole() {
+  ! grep -nE '\$\([^)]*$' "$1"
+}
+
+# whether the block $1 says nothing of a wrong key when the key is right and only sudo fails
+sudo_failing_is_no_wrong_key() {
+  local said
+  said="$(said_when_sudo_fails "$1" "$T/keys/repository.asc")"
+  [[ "$said" != *"Not Tuatara"* ]]
+}
+
+# whether it does say so of the wrong key $2, sudo failing or not
+wrong_key_told() {
+  local said
+  said="$(said_when_sudo_fails "$1" "$2")"
+  [[ "$said" == *"Not Tuatara's key"* ]]
+}
+
+# what the block $1 prints when the site serves the file $2 and sudo fails
+# shellcheck disable=SC2329  # the stand-ins are called by the block
+said_when_sudo_fails() (
+  cd "$(mktemp -d "$T/root.XXXXXX")"
+  served="$2"
+  sudo() { return 1; }
+  curl() { while [ $# -gt 1 ] && [ "$1" != -fsSLo ]; do shift; done; cp "$served" "$2"; }
+  wget() { cp "$served" "$2"; }
+  set +e
+  eval "$(sed -e "s/@FINGERPRINT@\|\<[0-9A-F]\{40\}\>/$(fingerprint_of "$T/keys/repository")/g" "$1")" 2>&1
+)
+
 not_installs() {
   ! installs "$1" "$2"
 }
@@ -871,8 +903,11 @@ test_docs() {
     fingerprint_written "$file" "$dir"/*
     count=0
     for block in "$dir"/*; do
+      passes "$file: ${block##*/} can be pasted" pasted_whole "$block"
       grep -qs -- '--show-keys --with-colons' "$block" || continue
       count=$((count + 1))
+      passes "$file: sudo failing is not called a wrong key" sudo_failing_is_no_wrong_key "$block"
+      passes "$file: a wrong key is called so" wrong_key_told "$block" "$T/served/other"
       passes "$file: the right key is put in place" installs "$block" "$T/keys/repository.asc"
       cp "$T/put" "$T/canonical"
       for wrong in other two-keys two-blocks with-secret empty; do
