@@ -1,0 +1,97 @@
+# Makes the dnf, apt and pacman repositories of the newest release of Tuatara
+# (update.sh) and serves them on GitHub Pages, the whole site replaced at
+# once. It looks every six hours, and is run by hand after a release (Actions,
+# Publish, Run workflow). Nothing in Tuatara's own repository starts it, so no
+# token reaches across the two.
+name: Publish
+
+on:
+  schedule:
+    - cron: '41 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Publish even when the site holds this version or a newer one (a release withdrawn)
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+jobs:
+  make:
+    name: Make the repositories
+    # a fork has neither the key nor the site
+    if: github.repository == 'Tuatara-Editor/tuatara-repositories' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # holds the secret SIGNING_KEY; the environment lets only main have it
+    environment: signing
+    permissions:
+      contents: read
+    outputs:
+      new: ${{ steps.fetch.outputs.new }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: The newest release's packages, checked
+        id: fetch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force && '--force' || '' }}
+        run: |
+          ./update.sh fetch ${FORCE:+"$FORCE"} work
+          if [ ! -f work/nothing-new ]; then echo new=true >> "$GITHUB_OUTPUT"; fi
+
+      - name: The tools
+        if: steps.fetch.outputs.new == 'true'
+        run: ./update.sh tools
+
+      # the one step given the key: our script, and Fedora's tools cut off from the network
+      - name: The repositories, signed
+        if: steps.fetch.outputs.new == 'true'
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+        run: ./update.sh make work
+
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        if: steps.fetch.outputs.new == 'true'
+        with:
+          path: work/site
+
+  deploy:
+    name: Serve them
+    needs: make
+    if: needs.make.outputs.new == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+        id: deploy
+
+  # apart from the two above, so that a key near its end stops nothing: the run fails, and GitHub sends mail
+  key:
+    name: The signing key has time left
+    if: github.repository == 'Tuatara-Editor/tuatara-repositories'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - run: ./update.sh key-check
