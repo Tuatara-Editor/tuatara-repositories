@@ -574,9 +574,21 @@ installs() {
     apt() { :; }
     curl() { while [ $# -gt 1 ] && [ "$1" != -fsSLo ]; do shift; done; cp "$served" "$2"; }
     wget() { cp "$served" "$2"; }
-    eval "$(sed -e "s|/etc/|$root/etc/|g" -e "s|@FINGERPRINT@|$(fingerprint_of "$T/keys/repository")|g" "$1")"
+    eval "$(sed -e "s|/etc/|$root/etc/|g" -e "s/@FINGERPRINT@\|\<[0-9A-F]\{40\}\>/$(fingerprint_of "$T/keys/repository")/g" "$1")"
   ) > /dev/null 2>&1 || true
   [ -n "$(find "$root/etc" -type f)" ]
+}
+
+# whether each fingerprint written in the files is that of the key committed here, or none is written yet
+written_right() {
+  local written ours=""
+  written="$(grep -ohE '\<[0-9A-F]{40}\>' "$@" | sort -u || true)"
+  [ -n "$written" ] || return 0
+  if [ -e "$subject/tuatara-repositories.asc" ]; then
+    ours="$(gpg --homedir "$T/none" --batch --with-colons --show-keys "$subject/tuatara-repositories.asc" |
+      awk -F: '$1 == "fpr" { print $10; exit }')"
+  fi
+  [ "$written" = "$ours" ]
 }
 
 not_installs() {
@@ -595,9 +607,11 @@ test_docs() {
   GNUPGHOME="$dir" gpg -q --batch --armor --export > "$T/two-keys"
   cat "$T/keys/repository.asc" "$T/keys/other.secret" > "$T/with-secret"
   : > "$T/empty"
+  mkdir -m 700 "$T/none"
   for file in "$@"; do
     dir="$(mktemp -d "$T/blocks.XXXXXX")"
     passes "$file has the section" blocks "$file" "$dir"
+    passes "$file: the fingerprint written is the repository's key's" written_right "$dir"/*
     count=0
     for block in "$dir"/*; do
       grep -qs -- '--show-keys --with-colons' "$block" || continue

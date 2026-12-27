@@ -1,9 +1,10 @@
 # tuatara-repositories
 
-The package repositories of [Tuatara](https://github.com/Tuatara-Editor/tuatara),
-so that `dnf upgrade`, `apt upgrade` and `pacman -Syu` find a new version. They
-hold the packages of the newest release, made by Tuatara's release workflow;
-nothing is built again here. Tuatara's README has each system's commands.
+The package repositories of
+[Tuatara](https://github.com/Tuatara-Editor/tuatara), so that `dnf upgrade`,
+`apt upgrade` and `pacman -Syu` find a new version. They hold the packages of
+the newest release, made by Tuatara's release workflow; nothing is built again
+here. Tuatara's README has each system's commands.
 
 |          | Systems                     | Processors       |
 |----------|-----------------------------|------------------|
@@ -16,13 +17,13 @@ Fingerprint of the signing key: `@FINGERPRINT@`
 
 ## How they are made
 
-`update.sh` takes the newest release published (pre-releases too until 1.0)
-only when the version's tag is signed with the key in
-`tuatara-release-signer.asc`, and each package only when it matches the
-release's `SHA256SUMS` and GitHub's build record says that Tuatara's release
-workflow built it from the commit that tag signs. It signs the Fedora and Arch packages and the three lists, checks every
-signature with the public key alone, and makes the site whole. An older release
-never replaces a newer one unless asked to.
+`update.sh` takes the newest release published (pre-releases too until 1.0) only
+when the version's tag is signed with the key in `tuatara-release-signer.asc`,
+and each package only when it matches the release's `SHA256SUMS` and GitHub's
+build record says that Tuatara's release workflow built it from the commit that
+tag signs. It signs the Fedora and Arch packages and the three lists, checks
+every signature with the public key alone, and makes the site whole. An older
+release never replaces a newer one unless asked to.
 
 The workflow `Publish` runs it every six hours and by hand, and replaces the
 site in one step. The packages are never in git. The Fedora and Arch packages
@@ -75,7 +76,7 @@ type. Give that to GitHub and delete it:
 ```sh
 gh secret set SIGNING_KEY --env signing --repo Tuatara-Editor/tuatara-repositories < FILE
 rm -r "$(dirname FILE)"
-git add tuatara-repositories.asc    # then commit, signed, and push
+git add tuatara-repositories.asc    # then commit, signed, on a branch and open a pull request
 ```
 
 Keep a second copy of `DIR` somewhere else, and move the revocation certificate
@@ -90,7 +91,9 @@ days before):
 
 ```sh
 ./new-key.sh renew DIR
-git commit -m "Renew the signing subkey" tuatara-repositories.asc && git push
+git switch -c renew
+git commit -m "Renew the signing subkey" tuatara-repositories.asc
+git push -u origin renew && gh pr create --fill
 ```
 
 The secret stays as it is. The next run publishes the new public key, and
