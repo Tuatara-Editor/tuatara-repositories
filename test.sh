@@ -458,7 +458,8 @@ test_key_check() {
 
 # the signed lists and packages of $FIX/made, checked as make checks them; rpm is stood in for
 signed() {
-  printf '#!/bin/sh\necho "Header V4 EdDSA/SHA512 Signature, key ID x: OK"\n' > "$T/bin/rpmkeys"
+  # says much more after the line looked for, as a reader that stops at that line would break the pipe
+  printf '#!/bin/sh\necho "Header V4 EdDSA/SHA512 Signature, key ID x: OK"\nseq 100000\n' > "$T/bin/rpmkeys"
   chmod +x "$T/bin/rpmkeys"
   GNUPGHOME="$(mktemp -d "$T/check.XXXXXX")" PATH="$T/bin:$PATH" \
     bash -c '. "$1"; check_signatures "$2" "$2/rpmdb"' _ "$R/update.sh" "$FIX/made/site"

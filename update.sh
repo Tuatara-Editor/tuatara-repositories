@@ -279,7 +279,7 @@ check_signature() {
 # every signature of the site $1 checked as a system that has the public key alone checks it; GNUPGHOME and $2,
 # a directory for rpm's keys, are new ones
 check_signatures() {
-  local site="$1" file
+  local site="$1" file said
   gpg -q --batch --import "$key_file"
   check_signature "$site/rpm/repodata/repomd.xml.asc" "$site/rpm/repodata/repomd.xml"
   check_signature "$site/deb/InRelease"
@@ -288,7 +288,8 @@ check_signatures() {
   done
   rpmkeys --dbpath "$2" --import "$key_file"
   for file in "$site"/rpm/*.rpm; do
-    rpmkeys --dbpath "$2" -Kv "$file" | grep -qi 'signature.*: OK' ||
+    # read whole before it is searched: a grep that stops at the first match breaks the pipe rpmkeys still writes to
+    { said="$(rpmkeys --dbpath "$2" -Kv "$file")" && grep -qi 'signature.*: OK' <<< "$said"; } ||
       die "${file##*/}: its signature does not verify with tuatara-repositories.asc"
   done
 }

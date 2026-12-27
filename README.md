@@ -162,15 +162,15 @@ gh repo view $repo --json visibility,isEmpty
 gh api repos/$repo/collaborators --jq '.[] | "\(.login) \(.role_name)"'
 ```
 
-**3. Actions:** GitHub's own and the organisation's alone, pinned to a full
-commit, with a token that only reads.
+**3. Actions:** GitHub's own and those of this organisation alone, which need no
+naming, pinned to a full commit, with a token that only reads.
 
 ```sh
 gh api --method PUT repos/$repo/actions/permissions --input - <<'END'
 {"enabled": true, "allowed_actions": "selected", "sha_pinning_required": true}
 END
 gh api --method PUT repos/$repo/actions/permissions/selected-actions --input - <<'END'
-{"github_owned_allowed": true, "verified_allowed": false, "patterns_allowed": ["Tuatara-Editor/*"]}
+{"github_owned_allowed": true, "verified_allowed": false, "patterns_allowed": []}
 END
 gh api --method PUT repos/$repo/actions/permissions/workflow --input - <<'END'
 {"default_workflow_permissions": "read", "can_approve_pull_request_reviews": false}
@@ -181,7 +181,9 @@ gh api repos/$repo/actions/permissions/workflow
 ```
 
 **4. *You:* sign the commits and push `main`,** then turn `Publish` off until
-there is a key; else it fails every six hours, with mail, which does no harm.
+there is a key; else it fails every six hours, with mail, which does no harm. GitHub
+may need a minute before it knows the workflow: repeat the line that turns it
+off until the list says so. Go on when the first run of `Tests` has passed.
 
 ```sh
 git rebase --root --exec 'git commit --amend --no-edit -S'
@@ -190,6 +192,7 @@ git push -u origin main
 gh workflow disable publish.yml --repo $repo
 gh api repos/$repo/commits --jq '.[] | "\(.commit.verification.verified) \(.commit.message | split("\n")[0])"'
 gh workflow list --all --repo $repo
+gh run list --repo $repo --workflow tests.yml --limit 1
 ```
 
 **5. Rules for `main`:** a pull request whose three checks have passed, signed
@@ -268,24 +271,27 @@ rm -r "$(dirname FILE)"
 ```
 
 **9. *You:* commit the public key,** with the fingerprint written for
-`@FINGERPRINT@` in this file, by a pull request, signed.
+`@FINGERPRINT@` in this file, by a pull request, signed. The checks take a
+moment to begin: repeat from `gh pr checks` when it says that there are none.
+If GitHub refuses the push to `main`, squash the pull request there.
 
 ```sh
-git switch -c key
-git add tuatara-repositories.asc README.md
-git commit -s -S -m "Add the repositories' public key"
-git push -u origin key && gh pr create --fill
-gh pr checks --watch
-git push origin key:main
+git switch -c key &&
+  git add tuatara-repositories.asc README.md &&
+  git commit -s -S -m "Add the repositories' public key" &&
+  git push -u origin key && gh pr create --fill
+gh pr checks --watch && git push origin key:main
 gh pr view key --json state --jq .state
 git switch main && git pull
 ```
 
-**10. Publish,** and see the version served once the run has ended.
+**10. Publish,** and see the version served once the run has ended. Look first
+that the run listed is the one just begun; it takes a moment to be there.
 
 ```sh
 gh workflow enable publish.yml --repo $repo
 gh workflow run publish.yml --repo $repo
+gh run list --repo $repo --workflow publish.yml --limit 2
 gh run watch --repo $repo "$(gh run list --repo $repo --workflow publish.yml --limit 1 --json databaseId \
   --jq '.[0].databaseId')"
 curl -fsS https://tuatara-editor.github.io/tuatara-repositories/version
