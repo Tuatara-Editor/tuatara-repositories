@@ -34,7 +34,7 @@ signer_fingerprint=9938B239826B86238AF8FCD8174D492DDF3F6B9D
 project=Tuatara-Editor/tuatara
 site_url="${SITE_URL:-https://tuatara-editor.github.io/tuatara-repositories}"
 # Fedora 44, which has the tools of all three: createrepo_c, rpmsign, apt-ftparchive, repo-add and gpg
-image=registry.fedoraproject.org/fedora:44@sha256:12151022b0ec7cb4d70ae14e4a4d319377323265d7198b69dd53ec92713198d5
+image=registry.fedoraproject.org/fedora:44@sha256:edabade172976c6dae229b300a1f88edea804bc94e9836edb7304059eb3aa2a5
 tools_image=localhost/tuatara-repositories-tools
 # days before the signing subkey's end at which key-check starts to fail
 warn_days=90

@@ -53,7 +53,7 @@ network; `./test.sh make` also makes and signs small packages in containers;
 with `podman` has apt, rpm and pacman judge what they put in place.
 
 `tuatara-release-signer.asc` is the public key Tuatara's tags are signed with,
-as its manual's chapter 19 gives it (from <https://github.com/YardQuit.gpg>,
+as the chapter "Packages" of its manual gives it (from <https://github.com/YardQuit.gpg>,
 fingerprint `9938 B239 826B 8623 8AF8 FCD8 174D 492D DF3F 6B9D`). When that key
 changes, commit the new one here.
 
@@ -295,7 +295,7 @@ curl -fsS https://tuatara-editor.github.io/tuatara-repositories/version
 before the site is served. This shows that none is left:
 
 ```sh
-for file in README.org doc/manual/20-making-it-your-own.org; do
+for file in README.org doc/manual/01-getting-started.org; do
   curl -fsS https://raw.githubusercontent.com/Tuatara-Editor/tuatara/main/$file | grep -c @FINGERPRINT@
 done
 ```

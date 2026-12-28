@@ -766,7 +766,8 @@ blocks() {
   python3 - "$1" "$2" <<'PY'
 import re, sys
 text = open(sys.argv[1]).read()
-start = max(text.find("*** From the package repositories"), text.find("** Installing and updating Tuatara"))
+start = max(text.find(heading) for heading in (
+    "*** From the package repositories", "** The repository's key", "** Installing and updating Tuatara"))
 if start < 0: sys.exit("no section on the repositories")
 for number, block in enumerate(re.findall(r"#\+begin_example\n(.*?)#\+end_example", text[start:], re.S)):
     open("%s/block%02d" % (sys.argv[2], number), "w").write(block)
@@ -949,8 +950,8 @@ test_docs() {
 
 # ---- what apt, rpm and pacman themselves read ------------------------------
 
-ubuntu=docker.io/library/ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db
-arch=docker.io/library/archlinux@sha256:e43f1fd80e073992c5f173efbbbf65144170bf60aeb7369940087d63eacea8f4
+ubuntu=docker.io/library/ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
+arch=docker.io/library/archlinux@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334
 
 # a flat apt repository and a pacman database in $1, both empty and signed with the key NAME
 empty_repositories() {
