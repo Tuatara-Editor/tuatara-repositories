@@ -748,7 +748,7 @@ test_pages() {
   passes "the setup protects the tags and main before there is a secret" protected_before_the_secret
   passes "the rules the setup sends" rules_hold
   passes "a stolen key means a new primary" test -z "$(line_of revkey)"
-  passes "gpgcheck=1 is said to stay" test -n "$(line_of '`gpgcheck=1` in the Fedora lines there must stay')"
+  passes "gpgcheck=1 is said to stay" test -n "$(line_of '`gpgcheck=1` in the Fedora and openSUSE lines there must stay')"
   passes "a second copy and the revocation certificate" test -n "$(line_of 'openpgp-revocs.d')"
   passes "the committed signer is the one key the manual publishes" test \
     "$(gpg --batch --with-colons --show-keys "$subject/tuatara-release-signer.asc" |
