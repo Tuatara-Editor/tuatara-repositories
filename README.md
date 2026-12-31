@@ -2,15 +2,15 @@
 
 The package repositories of
 [Tuatara](https://github.com/Tuatara-Editor/tuatara), so that `dnf upgrade`,
-`apt upgrade` and `pacman -Syu` find a new version. They hold the packages of
-the newest release, made by Tuatara's release workflow; nothing is built again
-here. Tuatara's README has each system's commands.
+`zypper dup`, `apt upgrade` and `pacman -Syu` find a new version. They hold the
+packages of the newest release, made by Tuatara's release workflow; nothing is
+built again here. Tuatara's README has each system's commands.
 
-|          | Systems                     | Processors       |
-|----------|-----------------------------|------------------|
-| `rpm/`   | Fedora 44 and newer         | x86_64, aarch64  |
-| `deb/`   | Ubuntu 26.04 and newer      | amd64, arm64     |
-| `arch/`  | Arch and those built on it  | x86_64           |
+|          | Systems                                                | Processors       |
+|----------|--------------------------------------------------------|------------------|
+| `rpm/`   | Fedora 44 and newer, openSUSE Tumbleweed and Leap 16.1 | x86_64, aarch64  |
+| `deb/`   | Ubuntu 26.04 and newer                                 | amd64, arm64     |
+| `arch/`  | Arch and those built on it                             | x86_64           |
 
 They are served from <https://tuatara-editor.github.io/tuatara-repositories>.
 Fingerprint of the signing key: `6F4309AAB2F1E4B9B48F3E0B8813D64100DA414C`
@@ -61,7 +61,7 @@ changes, commit the new one here.
 
 A key for these repositories alone. The primary key, which only certifies,
 stays offline; GitHub holds a signing subkey that ends after two years. Both
-are Ed25519 (OpenPGP version 4), which dnf, apt and pacman all take.
+are Ed25519 (OpenPGP version 4), which dnf, zypper, apt and pacman all take.
 
 **Making it**, on a machine you trust, `DIR` on an offline medium (after the
 repository and its protection are set up, below):
@@ -86,8 +86,8 @@ Keep a second copy of `DIR` somewhere else, and move the revocation certificate
 in `DIR/openpgp-revocs.d` to a third place: whoever holds it can revoke the
 key, and without the key it is how you do. Write the fingerprint the script
 prints in place of `@FINGERPRINT@` here and in Tuatara's README and manual.
-`gpgcheck=1` in the Fedora lines there must stay: it is what keeps a package
-signed by a revoked key from being installed.
+`gpgcheck=1` in the Fedora and openSUSE lines there must stay: it is what keeps
+a package signed by a revoked key from being installed.
 
 **Renewing it**, when the workflow fails saying that the subkey ends soon (90
 days before):
@@ -157,7 +157,7 @@ gh api repos/Tuatara-Editor/tuatara/rulesets/$id \
 The second command names those who can.
 
 ```sh
-gh repo create $repo --public --description "Tuatara's repositories for dnf, apt and pacman"
+gh repo create $repo --public --description "Tuatara's repositories for dnf, zypper, apt and pacman"
 gh repo view $repo --json visibility,isEmpty
 gh api repos/$repo/collaborators --jq '.[] | "\(.login) \(.role_name)"'
 ```

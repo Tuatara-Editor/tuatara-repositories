@@ -748,7 +748,7 @@ test_pages() {
   passes "the setup protects the tags and main before there is a secret" protected_before_the_secret
   passes "the rules the setup sends" rules_hold
   passes "a stolen key means a new primary" test -z "$(line_of revkey)"
-  passes "gpgcheck=1 is said to stay" test -n "$(line_of '`gpgcheck=1` in the Fedora lines there must stay')"
+  passes "gpgcheck=1 is said to stay" test -n "$(line_of '`gpgcheck=1` in the Fedora and openSUSE lines there must stay')"
   passes "a second copy and the revocation certificate" test -n "$(line_of 'openpgp-revocs.d')"
   passes "the committed signer is the one key the manual publishes" test \
     "$(gpg --batch --with-colons --show-keys "$subject/tuatara-release-signer.asc" |
@@ -786,6 +786,7 @@ installs() {
     served="$2"
     sudo() { "$@"; }
     apt() { :; }
+    zypper() { :; }
     curl() { while [ $# -gt 1 ] && [ "$1" != -fsSLo ]; do shift; done; cp "$served" "$2"; }
     wget() { cp "$served" "$2"; }
     eval "$(sed -e "s|/etc/|$root/etc/|g" -e "s/@FINGERPRINT@\|\<[0-9A-F]\{40\}\>/$(fingerprint_of "$T/keys/repository")/g" "$1")"
@@ -933,7 +934,7 @@ test_docs() {
         fi
       done
     done
-    passes "$file: Fedora's and Ubuntu's lines compare the fingerprint" test "$count" = 2
+    passes "$file: Fedora's, openSUSE's and Ubuntu's lines compare the fingerprint" test "$count" = 3
     remove="$(grep -ls 'dnf remove tuatara' "$dir"/* | head -n 1 || true)"
     passes "$file: removing on Fedora takes the repository's key cache" \
       grep -qsF 'sudo rm -rf /var/cache/libdnf5/tuatara-*' "${remove:-/dev/null}"
